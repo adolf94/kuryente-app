@@ -234,7 +234,7 @@ def record_payment(req: func.HttpRequest) -> func.HttpResponse:
         "Status": "Approved",
         "DateAdded": datetime.datetime.now(tz=datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "File": body,
-        "PaymentBy": body["PaymentBy"]
+        "PaymentBy": body.get("PaymentBy") or body.get("paymentBy", "")
     }
 
     add_to_app("PaymentsUploads", new_item)
@@ -350,6 +350,17 @@ def decide_payment(req: func.HttpRequest) -> func.HttpResponse:
     if(body["newStatus"] == "Approved"):
         item["Status"] = "Approved"
         current_timer = get_latest_from_container("TimerDetails")
+        # optional rate override: apply this rate to the payment's coverage and
+        # carry it forward for subsequent payments
+        rate_override = None
+        if body.get("rate") is not None:
+            try:
+                rate_override = float(body["rate"])
+            except (TypeError, ValueError):
+                return func.HttpResponse(json.dumps({"error": "rate must be a number"}), mimetype="application/json", status_code=400)
+            if rate_override <= 0:
+                return func.HttpResponse(json.dumps({"error": "rate must be greater than zero"}), mimetype="application/json", status_code=400)
+            current_timer["Rate"] = rate_override
         last_disconnect_time = datetime.datetime.strptime(current_timer["DisconnectTime"], "%Y-%m-%dT%H:%M:%SZ")
         days_to_add = math.floor(float(item["File"]["amount"]) / current_timer["Rate"])
         days_to_add = math.floor((float(item["File"]["amount"]) + current_timer.get("Excess",0)) / current_timer["Rate"])
@@ -362,7 +373,7 @@ def decide_payment(req: func.HttpRequest) -> func.HttpResponse:
             "DisconnectTime": new_disconnect_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "PaymentId": item["id"],
             "Excess":excess_amount,
-            "Rate": new_daily
+            "Rate": rate_override if rate_override is not None else new_daily
         }
         switch_device(True)
         item["Days"] = days_to_add
@@ -542,6 +553,30 @@ def create_bill(req:func.HttpRequest) -> func.HttpResponse:
     add_to_app("TimerDetails",latest_timer)
 
     return func.HttpResponse(json.dumps(bill),mimetype="application/json",  status_code=200)
+
+
+@app.route(route="update_rate", methods=[func.HttpMethod.POST], auth_level=func.AuthLevel.ANONYMOUS)
+def update_rate(req: func.HttpRequest) -> func.HttpResponse:
+    user, error = verify_custom_jwt(req.headers.get("Authorization"))
+    if user is None:
+        return unauthorized_response(error)
+
+    if not has_scope(user, "admin"):
+        return forbidden_response("admin")
+
+    body = req.get_json()
+    try:
+        new_rate = float(body["rate"])
+    except (KeyError, TypeError, ValueError):
+        return func.HttpResponse(json.dumps({"error": "rate is required and must be a number"}), mimetype="application/json", status_code=400)
+    if new_rate <= 0:
+        return func.HttpResponse(json.dumps({"error": "rate must be greater than zero"}), mimetype="application/json", status_code=400)
+
+    latest_timer = get_latest_from_container("TimerDetails")
+    latest_timer["Rate"] = new_rate
+    add_to_app("TimerDetails", latest_timer)
+
+    return func.HttpResponse(json.dumps(latest_timer), mimetype="application/json", status_code=200)
 
 
 @app.route(route="add_reading", auth_level=func.AuthLevel.ANONYMOUS)

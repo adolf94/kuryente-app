@@ -34,15 +34,16 @@ export const usePaymentMutation = ()=>{
             })
         },
         onSuccess:(data)=>{
-            queryClient.setQueryData<any[]>([PAYMENT], (prev)=>[...(prev||[]), data])
+            queryClient.setQueryData<any[]>([PAYMENT], (prev)=>[...(prev||[]), data.payment])
         }
     })
 
     const decide_admin = useMutation({
-        mutationFn:({id,decision})=>{
+        mutationFn:({id,decision,rate}:{id:string,decision:string,rate?:number})=>{
             return api.post("/decide_payment", {
                 id: id,
-                newStatus:decision
+                newStatus:decision,
+                ...(rate != null ? { rate } : {})
               }).then((res)=>{
                 return res.data
               })

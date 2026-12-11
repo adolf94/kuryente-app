@@ -16,6 +16,7 @@ import { getAllReadings, getPayments, PAYMENT, READING, usePaymentMutation, useA
 import AddMasterBillDialog from '../../components/index/admin/AddMasterBillDialog'
 import AdminMetricCard from '../../components/index/admin/AdminMetricCard'
 import AdminBillDetailsDialog from '../../components/index/admin/AdminBillDetailsDialog'
+import DailyRateDialog from '../../components/index/admin/DailyRateDialog'
 import ViewReadingsDialog from '../../components/index/admin/ViewReadingsDialog'
 import PaymentCoverageDialog from '../../components/index/PaymentCoverageDialog'
 import { formatPaymentCoverage } from '../../utils/paymentCoverage'
@@ -50,13 +51,20 @@ function RouteComponent() {
   const [activeTab, setActiveTab] = useState(0)
   const [timerInfo, setTimerInfo] = useState<any>(null)
   const [isLoading, setLoading] = useState(false)
+  const [savingRate, setSavingRate] = useState(false)
+  const [rateDialog, setRateDialog] = useState<{ open: boolean; mode: 'bill' | 'rate' | 'payment'; suggested: number | null }>({ open: false, mode: 'bill', suggested: null })
+  const [pendingDecision, setPendingDecision] = useState<{ id: string } | null>(null)
+
+  const refreshTimerInfo = () => {
+    anonApi.get("/get_timer_info").then((res: any) => {
+      setTimerInfo(res.data)
+    })
+  }
 
   const [headerMenuAnchor, setHeaderMenuAnchor] = useState<null | HTMLElement>(null)
 
   useEffect(() => {
-    anonApi.get("/get_timer_info").then((res: any) => {
-      setTimerInfo(res.data)
-    })
+    refreshTimerInfo()
   }, [])
 
   const stats = useMemo(() => {
@@ -88,33 +96,78 @@ function RouteComponent() {
       title: "Confirm Decision",
       description: `Are you sure you want to mark this as ${decision["label"]}?`
     }).then(async (val) => {
-      if (!val) return
-      if (val.confirmed) {
-        var res = await decide_admin.mutateAsync({ id: p_data.id, decision: decision.label })
-        if (decision.label == "Approved") {
-          confirm({
-            title: "Approved",
-            description: `Payment confirmed. Extension granted till ${moment(res?.timer.DisconnectTime).format("MMM DD")}`,
-            hideCancelButton: true
-          })
-        } else {
-          confirm({
-            title: "Decision Recorded",
-            description: `${decision.label} Successful`,
-            hideCancelButton: true
-          })
-        }
+      if (!val || !val.confirmed) return
+      if (decision.label == "Approved") {
+        // let the admin review/override the daily rate before computing the extension
+        setPendingDecision({ id: p_data.id })
+        setRateDialog({ open: true, mode: 'payment', suggested: timerInfo?.Rate ?? null })
+      } else {
+        await decide_admin.mutateAsync({ id: p_data.id, decision: decision.label })
+        confirm({
+          title: "Decision Recorded",
+          description: `${decision.label} Successful`,
+          hideCancelButton: true
+        })
       }
     })
+  }
+
+  const confirmPaymentRate = async (rate: number) => {
+    setSavingRate(true)
+    try {
+      const overridden = rateDialog.suggested == null || rate !== rateDialog.suggested
+      const res = await decide_admin.mutateAsync({
+        id: pendingDecision!.id,
+        decision: "Approved",
+        ...(overridden ? { rate } : {})
+      })
+      setTimerInfo(res?.timer)
+      setRateDialog({ open: false, mode: 'payment', suggested: null })
+      confirm({
+        title: "Approved",
+        description: `Payment confirmed. Extension granted till ${moment(res?.timer?.DisconnectTime).format("MMM DD")}`,
+        hideCancelButton: true
+      })
+    } finally {
+      setSavingRate(false)
+      setPendingDecision(null)
+    }
   }
 
   const generateBill = () => {
     setLoading(true)
     api.get(`/create_bill`, { params: { date: billDate } })
       .then(e => {
-        navigate({ to: `/user/bills/${billDate}` })
         setLoading(false)
+        setRateDialog({ open: true, mode: 'bill', suggested: e.data.daily_rate })
+        refreshTimerInfo()
       })
+  }
+
+  const confirmBillRate = async (rate: number) => {
+    const overridden = rateDialog.suggested == null || rate !== rateDialog.suggested
+    if (overridden) {
+      setSavingRate(true)
+      try {
+        await api.post(`/update_rate`, { rate })
+        refreshTimerInfo()
+      } finally {
+        setSavingRate(false)
+      }
+    }
+    setRateDialog({ open: false, mode: 'bill', suggested: null })
+    navigate({ to: `/user/bills/${billDate}` })
+  }
+
+  const confirmGlobalRate = async (rate: number) => {
+    setSavingRate(true)
+    try {
+      const res = await api.post(`/update_rate`, { rate })
+      setTimerInfo(res.data)
+      setRateDialog({ open: false, mode: 'rate', suggested: null })
+    } finally {
+      setSavingRate(false)
+    }
   }
 
   const MobilePaymentCard = ({ payment, showStatus = false }: { payment: any, showStatus?: boolean }) => (
@@ -521,23 +574,47 @@ function RouteComponent() {
               </CardContent>
             </Card>
 
-            {/* Quick Settings Placeholder */}
+            {/* Quick Settings */}
             <Card elevation={0} sx={{ borderRadius: 2, bgcolor: '#EEF2FF', border: '1px solid', borderColor: 'primary.100' }}>
               <CardContent sx={{ p: 3 }}>
-                <Stack direction="row" spacing={2} alignItems="center">
-                  <Box sx={{ p: 1.5, bgcolor: 'primary.500', color: 'white', borderRadius: 2 }}>
-                    <Shield />
-                  </Box>
-                  <Box>
-                    <Typography variant="subtitle1" fontWeight="700" color="primary.900">System Controls</Typography>
-                    <Typography variant="body2" color="primary.700">Global Rate: ₱150.00 / day</Typography>
-                  </Box>
+                <Stack direction="row" spacing={2} alignItems="center" justifyContent="space-between">
+                  <Stack direction="row" spacing={2} alignItems="center">
+                    <Box sx={{ p: 1.5, bgcolor: 'primary.500', color: 'white', borderRadius: 2 }}>
+                      <Shield />
+                    </Box>
+                    <Box>
+                      <Typography variant="subtitle1" fontWeight="700" color="primary.900">System Controls</Typography>
+                      <Typography variant="body2" color="primary.700">
+                        Global Rate: {timerInfo?.Rate != null ? `₱${numeral(timerInfo.Rate).format("0,0.00")} / day` : "—"}
+                      </Typography>
+                    </Box>
+                  </Stack>
+                  <Button size="small" variant="outlined" onClick={() => setRateDialog({ open: true, mode: 'rate', suggested: timerInfo?.Rate ?? null })}>
+                    Edit
+                  </Button>
                 </Stack>
               </CardContent>
             </Card>
           </Stack>
         </Grid>
       </Grid>
+
+      <DailyRateDialog
+        open={rateDialog.open}
+        suggestedRate={rateDialog.suggested}
+        title={rateDialog.mode === 'bill' ? "New Daily Rate" : rateDialog.mode === 'payment' ? "Payment Daily Rate" : "Edit Global Rate"}
+        description={rateDialog.mode === 'bill'
+          ? `The ${billDate} statement was generated with the computed daily rate below. Edit it and apply to override.`
+          : rateDialog.mode === 'payment'
+            ? "This rate is used to compute how many days this payment covers. Edit it to override for this approval and subsequent payments."
+            : "This rate is used to compute how many days each approved payment covers."}
+        busy={savingRate}
+        onClose={() => { setRateDialog({ open: false, mode: 'bill', suggested: null }); setPendingDecision(null) }}
+        onConfirm={(rate) =>
+          rateDialog.mode === 'bill' ? confirmBillRate(rate)
+          : rateDialog.mode === 'payment' ? confirmPaymentRate(rate)
+          : confirmGlobalRate(rate)}
+      />
 
     </Container>
   )
