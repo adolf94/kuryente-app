@@ -91,6 +91,14 @@ function RouteComponent() {
 
   const pendingPaymentsCount = useMemo(() => payments.filter(p => p.Status === 'Pending').length, [payments])
 
+  const knownEmails = useMemo(() => [...new Set(
+    payments.flatMap((p: any) => {
+      const pb = p.PaymentBy
+      const email = (pb && typeof pb === 'object' ? pb.email : (typeof pb === 'string' && pb.includes('@') ? pb : '') || '').trim().toLowerCase()
+      return email && email !== 'no-email@kuryente.app' ? [email] : []
+    })
+  )], [payments])
+
   const decide = (p_data: any, decision: any) => {
     confirm({
       title: "Confirm Decision",
@@ -319,7 +327,7 @@ function RouteComponent() {
           <Card elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
             <CardHeader
               title={<Typography variant="h6" fontWeight="600">Payment Feed</Typography>}
-              action={<AddPaymentDialog onCreate={() => { }} />}
+              action={<AddPaymentDialog onCreate={() => { }} knownEmails={knownEmails} />}
               sx={{ borderBottom: '1px solid', borderColor: 'divider', pb: 1.5, '& .MuiCardHeader-action': { alignSelf: 'center' } }}
             />
             <Box sx={{ px: 2, pt: 1 }}>

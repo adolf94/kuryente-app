@@ -12,7 +12,15 @@ from deps.google_auth import verify_custom_jwt, has_scope
 from deps.support_chat_ai import SupportChatManager
 from deps.tuya import get_status, save_status_checkpoint, switch_device
 from deps.textbee_sms import send_sms
-from deps.cosmosdb import add_to_app, add_to_finance, check_notifs_gcash, compute_daily, create_monthly_bill, get_all_container, get_complete_bill, get_file_by_id, get_item_by_id, get_latest_from_container, get_masterbills_by_billdate, get_reading_by_date
+from deps.email_notif import (notify_payer, notify_admin, notify_email, payer_name_email,
+                              normalize_recipients, unsubscribe_url_for,
+                              verify_unsubscribe_token, record_opt_out, reminder_stage)
+from deps.email_templates import (payment_pending_user, payment_approved_user,
+                                  payment_rejected_user, manual_recorded_user,
+                                  disconnect_reminder_user, admin_payment_pending,
+                                  admin_payment_auto_approved, admin_power_off,
+                                  unsubscribe_page_html, format_manila)
+from deps.cosmosdb import add_to_app, add_to_finance, check_notifs_gcash, compute_daily, create_monthly_bill, get_all_container, get_complete_bill, get_distinct_payer_emails, get_file_by_id, get_item_by_id, get_latest_from_container, get_masterbills_by_billdate, get_reading_by_date
 from deps.google_ai import extract_bill_info, identify_img_transact_ai
 from deps.azure_blob import get_file, upload_to_azure
 from werkzeug.utils import secure_filename
@@ -101,6 +109,23 @@ def persist_parsed_to_files(file_id, parsed):
     record["ParsedAt"] = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     add_to_finance("Files", record)
 
+def _app_url(path: str) -> str:
+    base = os.environ.get("APP_BASE_URL", "https://kuryente.adolfrey.com").rstrip("/")
+    return base + path
+
+
+def _unsubscribe_url(email: str):
+    return unsubscribe_url_for(email, os.environ.get("APP_BASE_URL", "https://kuryente.adolfrey.com"))
+
+
+def _request_value(req, name: str) -> str:
+    try:
+        value = req.form.get(name)
+    except Exception:
+        value = None
+    return value or req.params.get(name) or ""
+
+
 def unauthorized_response(reason: str):
     return func.HttpResponse(
         "",
@@ -126,6 +151,31 @@ def allowed_file(filename):
 def health(req: func.HttpRequest) -> func.HttpResponse:
 
     return func.HttpResponse("ok", status_code=200)
+
+
+@app.route(route="unsubscribe", methods=[func.HttpMethod.GET], auth_level=func.AuthLevel.ANONYMOUS)
+def unsubscribe_page(req: func.HttpRequest) -> func.HttpResponse:
+    # Landing page after clicking Unsubscribe in an email: waiver + confirm.
+    email = (req.params.get("email") or "").strip().lower()
+    token = req.params.get("token") or ""
+    if not verify_unsubscribe_token(email, token):
+        return func.HttpResponse(unsubscribe_page_html(state="error"), status_code=403, mimetype="text/html")
+    return func.HttpResponse(
+        unsubscribe_page_html(email=email, token=token, cancel_url=_app_url("/user")),
+        mimetype="text/html")
+
+
+@app.route(route="unsubscribe/confirm", methods=[func.HttpMethod.POST], auth_level=func.AuthLevel.ANONYMOUS)
+def unsubscribe_confirm(req: func.HttpRequest) -> func.HttpResponse:
+    email = (_request_value(req, "email") or "").strip().lower()
+    token = _request_value(req, "token") or ""
+    if not verify_unsubscribe_token(email, token):
+        return func.HttpResponse(unsubscribe_page_html(state="error"), status_code=403, mimetype="text/html")
+    if not record_opt_out(email):
+        return func.HttpResponse(unsubscribe_page_html(state="error"), status_code=500, mimetype="text/html")
+    return func.HttpResponse(
+        unsubscribe_page_html(email=email, state="done", cancel_url=_app_url("/user")),
+        mimetype="text/html")
 @app.route(route="upload_proof", auth_level=func.AuthLevel.ANONYMOUS, methods=[func.HttpMethod.POST])
 def upload_proof(req: func.HttpRequest) -> func.HttpResponse:
     #TODO : restrict filetype, filesize
@@ -234,7 +284,9 @@ def record_payment(req: func.HttpRequest) -> func.HttpResponse:
         "Status": "Approved",
         "DateAdded": datetime.datetime.now(tz=datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "File": body,
-        "PaymentBy": body.get("PaymentBy") or body.get("paymentBy", "")
+        "PaymentBy": body.get("PaymentBy") or body.get("paymentBy", ""),
+        # Optional admin-entered recipients for the User 6 email (may be empty)
+        "NotifyEmails": normalize_recipients(body.get("notifyEmails") or body.get("notify_emails") or [])
     }
 
     add_to_app("PaymentsUploads", new_item)
@@ -259,6 +311,14 @@ def record_payment(req: func.HttpRequest) -> func.HttpResponse:
     }
     switch_device(True)
     add_to_app("TimerDetails",new_data)
+
+    # User 6: email explicitly listed notify recipients (optional; after persistence)
+    for _email in new_item["NotifyEmails"]:
+        notify_email(_email, lambda _email=_email: manual_recorded_user(
+            amount=body.get("amount"), method=body.get("recipientBank", ""),
+            recorded_for=new_item["PaymentBy"], days_credited=body.get("days"),
+            recorded_at=new_item["DateAdded"], disconnect_at=new_data["DisconnectTime"],
+            view_url=_app_url("/user"), unsubscribe_url=_unsubscribe_url(_email)))
 
     return func.HttpResponse(json.dumps({
         "timer" : new_data,
@@ -393,6 +453,26 @@ def decide_payment(req: func.HttpRequest) -> func.HttpResponse:
 
     add_to_app("PaymentsUploads", item)
 
+    # Email notifications (after persistence; failures never affect the response)
+    _payer_name, _payer_email = payer_name_email(item)
+    _file = item.get("File") or {}
+    if item["Status"] == "Approved":
+        notify_payer(item, lambda: payment_approved_user(
+            payer_name=_payer_name, amount=_file.get("amount"),
+            method=_file.get("recipientBank", ""), source_label="Manual review",
+            days_added=item.get("Days", days_to_add),
+            coverage_start=item.get("CoverageStart"), coverage_end=item.get("CoverageEnd"),
+            excess=item.get("CoverageExcess"),
+            disconnect_at=(new_data or {}).get("DisconnectTime"),
+            view_url=_app_url("/user"), unsubscribe_url=_unsubscribe_url(_payer_email)))
+    elif item["Status"] == "Rejected":
+        notify_payer(item, lambda: payment_rejected_user(
+            payer_name=_payer_name, amount=_file.get("amount"),
+            method=_file.get("recipientBank", ""), reason=item.get("Reason") or None,
+            submitted_at=item.get("DateAdded"),
+            disconnect_at=current_timer.get("DisconnectTime"),
+            resubmit_url=_app_url("/user"), unsubscribe_url=_unsubscribe_url(_payer_email)))
+
     return func.HttpResponse(json.dumps({
         "timer" : new_data,
         "extend" : days_to_add,
@@ -497,6 +577,25 @@ def retry_payment(req: func.HttpRequest) -> func.HttpResponse:
         else:
             item["Reason"] = f"Found {len(result)} matching the payment. needs verification (retried {item['RetryCount']}x)"
     add_to_app("PaymentsUploads", item)
+
+    # User 2 + Admin A2 on retry auto-approval (after persistence)
+    if new_timer is not None:
+        _payer_name, _payer_email = payer_name_email(item)
+        _file = item.get("File") or {}
+        notify_payer(item, lambda: payment_approved_user(
+            payer_name=_payer_name, amount=_file.get("amount"),
+            method=_file.get("recipientBank", ""), source_label="Auto-verified (GCash match)",
+            days_added=item.get("Days"),
+            coverage_start=item.get("CoverageStart"), coverage_end=item.get("CoverageEnd"),
+            excess=item.get("CoverageExcess"),
+            disconnect_at=new_timer["DisconnectTime"],
+            view_url=_app_url("/user"), unsubscribe_url=_unsubscribe_url(_payer_email)))
+        notify_admin(lambda: admin_payment_auto_approved(
+            payer_name=_payer_name, payer_email=_payer_email,
+            amount=_file.get("amount"), method=_file.get("recipientBank", ""),
+            days_added=item.get("Days"), excess=item.get("CoverageExcess"),
+            disconnect_at=new_timer["DisconnectTime"], payment_id=item["id"],
+            admin_url=_app_url("/admin")))
 
     return func.HttpResponse(json.dumps({"data": item, "new_timer": new_timer}), mimetype="application/json", status_code=200)
 
@@ -703,6 +802,18 @@ def confirm_payment(req: func.HttpRequest) -> func.HttpResponse:
 
 
         send_sms(os.environ["SMS_NUMBER"],f"ACTION REQUIRED: New payment ({ai_data["recipientBank"]}) from kuryente-app is in for review!---{id}")
+        notify_payer(data, lambda: payment_pending_user(
+            payer_name=added_by["name"], amount=ai_data.get("amount"),
+            method=ai_data.get("recipientBank", ""), reference=ai_data.get("reference"),
+            estimated_days=ai_data.get("days"), submitted_at=data["DateAdded"],
+            view_url=_app_url("/user"), unsubscribe_url=_unsubscribe_url(added_by["email"])))
+        notify_admin(lambda: admin_payment_pending(
+            payer_name=added_by["name"], payer_email=added_by["email"],
+            amount=ai_data.get("amount"), method=ai_data.get("recipientBank", ""),
+            reference=ai_data.get("reference"), estimated_days=ai_data.get("days"),
+            submitted_at=data["DateAdded"], payment_id=id,
+            flagged_reason="Non-GCash payment requires manual review",
+            admin_url=_app_url("/admin")))
         output = {
                 "data": data,
                 "new_timer" : current_timer
@@ -754,6 +865,19 @@ def confirm_payment(req: func.HttpRequest) -> func.HttpResponse:
             data["CoverageExcess"] = excess_amount
             data["CoverageCredit"] = current_timer.get("Excess", 0)
             add_to_app("PaymentsUploads", data)
+            notify_payer(data, lambda: payment_approved_user(
+                payer_name=added_by["name"], amount=ai_data.get("amount"),
+                method=ai_data.get("recipientBank", ""), source_label="Auto-verified (GCash match)",
+                days_added=days_to_add, coverage_start=data.get("CoverageStart"),
+                coverage_end=data.get("CoverageEnd"), excess=excess_amount,
+                disconnect_at=new_data["DisconnectTime"], view_url=_app_url("/user"),
+                unsubscribe_url=_unsubscribe_url(added_by["email"])))
+            notify_admin(lambda: admin_payment_auto_approved(
+                payer_name=added_by["name"], payer_email=added_by["email"],
+                amount=ai_data.get("amount"), method=ai_data.get("recipientBank", ""),
+                days_added=days_to_add, excess=excess_amount,
+                disconnect_at=new_data["DisconnectTime"], payment_id=data["id"],
+                admin_url=_app_url("/admin")))
             # if(last_disconnect_time > datetime.datetime.now(datetime.UTC)):
             #     last_disconnect_time = datetime.datetime.now(datetime.UTC)
 
@@ -780,6 +904,18 @@ def confirm_payment(req: func.HttpRequest) -> func.HttpResponse:
             #notif
             add_to_app("PaymentsUploads", data)
             send_sms(os.environ["SMS_NUMBER"],f"ACTION REQUIRED: New payment ({ai_data["recipientBank"]}) from kuryente-app is in for review!---{id}")
+            notify_payer(data, lambda: payment_pending_user(
+                payer_name=added_by["name"], amount=ai_data.get("amount"),
+                method=ai_data.get("recipientBank", ""), reference=ai_data.get("reference"),
+                estimated_days=ai_data.get("days"), submitted_at=data["DateAdded"],
+                view_url=_app_url("/user"), unsubscribe_url=_unsubscribe_url(added_by["email"])))
+            notify_admin(lambda: admin_payment_pending(
+                payer_name=added_by["name"], payer_email=added_by["email"],
+                amount=ai_data.get("amount"), method=ai_data.get("recipientBank", ""),
+                reference=ai_data.get("reference"), estimated_days=ai_data.get("days"),
+                submitted_at=data["DateAdded"], payment_id=id,
+                flagged_reason=data.get("Reason"),
+                admin_url=_app_url("/admin")))
 
 
 
@@ -849,8 +985,43 @@ def turn_off_trigger(myTimer: func.TimerRequest) -> None:
         if extended_time > threshold_time:
             threshold_time = extended_time
 
-    if threshold_time <= datetime.datetime.now(datetime.UTC):
+    now = datetime.datetime.now(datetime.UTC)
+    threshold_iso = threshold_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # User 8: disconnect reminders at 3d / 1d (deduped per threshold on this record)
+    stage = reminder_stage(now, threshold_time, current_timer.get("ReminderSent"))
+    if stage:
+        _label = "1 day" if stage == "1d" else "3 days"
+        _recipients = get_distinct_payer_emails()
+        if not _recipients:
+            logging.warning("disconnect reminder (%s) skipped: no known payer emails", stage)
+        else:
+            _sent_count = 0
+            for _email, _name in _recipients.items():
+                if notify_email(_email, lambda _email=_email, _name=_name: disconnect_reminder_user(
+                        payer_name=_name, days_left_label=_label,
+                        disconnect_at=threshold_iso, daily_rate=current_timer.get("Rate"),
+                        pay_url=_app_url("/user"), unsubscribe_url=_unsubscribe_url(_email))):
+                    _sent_count += 1
+            _sent_map = dict(current_timer.get("ReminderSent") or {})
+            _sent_map[stage] = threshold_iso
+            current_timer["ReminderSent"] = _sent_map
+            add_to_app("TimerDetails", current_timer)
+            logging.info("disconnect reminder %s for threshold %s: sent to %d/%d recipients",
+                         stage, threshold_iso, _sent_count, len(_recipients))
+
+    if threshold_time <= now:
         send_sms(os.environ.get("SMS_NUMBER"), "KURYENTEAPP: Switch was turned off due to expiration of timer.")
         switch_device(False)
+        # Admin A4: email once per threshold (SMS/device behavior above unchanged)
+        if current_timer.get("PowerOffNotifiedFor") != threshold_iso:
+            _grace = format_manila(threshold_time) if "ExtendedTimer" in current_timer and threshold_time > disconnect_time else "None"
+            if notify_admin(lambda: admin_power_off(
+                    disconnect_at=threshold_iso, grace_extension=_grace,
+                    checked_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    last_payment_id=current_timer.get("PaymentId"),
+                    daily_rate=current_timer.get("Rate"), admin_url=_app_url("/admin"))):
+                current_timer["PowerOffNotifiedFor"] = threshold_iso
+                add_to_app("TimerDetails", current_timer)
 
     logging.info('Python timer trigger function executed.')

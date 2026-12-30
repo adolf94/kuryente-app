@@ -94,6 +94,32 @@ def get_all_container(container):
     items = container.query_items("select * from c  order by c._ts desc", enable_cross_partition_query=True)
     return list(items)
 
+
+def get_distinct_payer_emails() -> dict:
+    """{normalized_email: payer_name} from PaymentsUploads (newest first).
+
+    Collects dict-form PaymentBy.email, legacy string PaymentBy emails, and
+    manual-payment NotifyEmails. Placeholder/malformed entries excluded by
+    the caller-side normalization; first (newest) name per email wins.
+    """
+    result = {}
+    for payment in get_all_container("PaymentsUploads"):
+        emails = []
+        pb = payment.get("PaymentBy")
+        name = ""
+        if isinstance(pb, dict):
+            emails.append(pb.get("email") or "")
+            name = pb.get("name") or ""
+        elif isinstance(pb, str) and "@" in pb:
+            emails.append(pb)
+            name = pb
+        emails.extend(payment.get("NotifyEmails") or [])
+        for raw in emails:
+            email = str(raw or "").strip().lower()
+            if email and email != "no-email@kuryente.app" and email not in result:
+                result[email] = name
+    return result
+
 def get_masterbills_by_billdate(date):
     end_date = datetime.strptime(date, "%Y-%m-%d")
     start_date = end_date - relativedelta(months=1)

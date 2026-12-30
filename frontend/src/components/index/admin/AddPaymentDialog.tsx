@@ -1,4 +1,4 @@
-import { Button, Dialog, DialogActions, DialogContent, DialogTitle, Grid, InputAdornment, MenuItem, TextField, useMediaQuery, useTheme } from "@mui/material"
+import { Autocomplete, Button, Dialog, DialogActions, DialogContent, DialogTitle, Grid, InputAdornment, MenuItem, TextField, useMediaQuery, useTheme } from "@mui/material"
 import NumberInput from "./NumberInput"
 import { useMemo, useState } from "react"
 import { useConfirm } from "material-ui-confirm"
@@ -16,8 +16,12 @@ const AddPaymentDialog = (props: any) => {
         recipientBank: "Cash",
         datetime: moment().format("YYYY-MM-DDTHH:mm:ss"),
         days: 0,
-        paymentBy: ""
+        paymentBy: "",
+        notifyEmails: [] as string[]
     })
+    const knownEmails: string[] = props.knownEmails ?? []
+    const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+    const hasInvalidNotifyEmail = form.notifyEmails.some(e => !EMAIL_RE.test(e.trim()))
     const theme = useTheme()
     const isMobile = useMediaQuery(theme.breakpoints.down('sm'))
     const confirm = useConfirm()
@@ -62,7 +66,8 @@ const AddPaymentDialog = (props: any) => {
                     datetime: moment().format("YYYY-MM-DDTHH:mm:ss"),
                     rate: 150,
                     days: 0,
-                    paymentBy: ""
+                    paymentBy: "",
+                    notifyEmails: []
                 })
             })
         } else {
@@ -72,8 +77,9 @@ const AddPaymentDialog = (props: any) => {
 
     const submitable = useMemo(() => {
         if (!form.amount) return false
+        if (hasInvalidNotifyEmail) return false
         return true
-    }, [form.amount])
+    }, [form.amount, hasInvalidNotifyEmail])
 
     return <>
         <Button variant="text" onClick={() => {
@@ -106,6 +112,25 @@ const AddPaymentDialog = (props: any) => {
                     </Grid>
                     <Grid size={12}>
                         <TextField label="Payment By" size="small" fullWidth value={form.paymentBy} onChange={(evt: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, paymentBy: evt.target.value })} />
+                    </Grid>
+                    <Grid size={12}>
+                        <Autocomplete
+                            multiple
+                            freeSolo
+                            size="small"
+                            options={knownEmails}
+                            value={form.notifyEmails}
+                            onChange={(_, value) => setForm({ ...form, notifyEmails: [...new Set(value.map(e => e.trim().toLowerCase()).filter(Boolean))] })}
+                            renderInput={(params) => (
+                                <TextField
+                                    {...params}
+                                    label="Notify users (optional)"
+                                    size="small"
+                                    error={hasInvalidNotifyEmail}
+                                    helperText={hasInvalidNotifyEmail ? "Some entries are not valid email addresses" : "Leave blank = no email sent for this payment"}
+                                />
+                            )}
+                        />
                     </Grid>
                     <Grid size={12}>
                         <NumberInput label="rate" variant="outlined" value={form.rate} size="small" onChange={(evt: string) => onFormChange("rate", Number.parseFloat(evt))} />
