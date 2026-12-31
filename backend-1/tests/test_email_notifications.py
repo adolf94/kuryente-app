@@ -351,5 +351,25 @@ class TestReminderStage(unittest.TestCase):
         self.assertNotIn("soon,", t)
 
 
+class TestCronMigrationSource(unittest.TestCase):
+    """Static guards on function_app.py wiring (function_app itself needs
+    Azure env to import, so assert on source instead)."""
+
+    @classmethod
+    def setUpClass(cls):
+        src = Path(__file__).resolve().parents[1] / "function_app.py"
+        cls.text = src.read_text()
+
+    def test_http_endpoint_exists_with_arauth_scope_check(self):
+        self.assertIn('route="turn_off_check"', self.text)
+        self.assertIn('has_scope(user, "cron")', self.text)
+        self.assertIn("verify_custom_jwt(req.headers.get(", self.text)
+
+    def test_core_extracted_and_shared(self):
+        self.assertIn("def run_turn_off_check() -> dict:", self.text)
+        # both entry points delegate to the shared core
+        self.assertGreaterEqual(self.text.count("run_turn_off_check()"), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

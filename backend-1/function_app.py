@@ -969,9 +969,11 @@ def chat_with_ai(req:func.HttpRequest) -> func.HttpResponse:
     return func.HttpResponse(json.dumps(output), status_code=200,mimetype="application/json" )
     
 
-@app.timer_trigger(schedule="0 5 6 * * *", arg_name="myTimer", run_on_startup=False,
-              use_monitor=False)
-def turn_off_trigger(myTimer: func.TimerRequest) -> None:
+def run_turn_off_check() -> dict:
+    """Daily timer check: disconnect reminders (User 8), power-off SMS +
+    Admin A4 email on expiry. Called by the timer trigger (to be replaced
+    by homelab-cron-agent) and by POST /turn_off_check. Returns a summary
+    dict for the HTTP response / logs."""
 
     save_status_checkpoint()
 
@@ -1025,3 +1027,28 @@ def turn_off_trigger(myTimer: func.TimerRequest) -> None:
                 add_to_app("TimerDetails", current_timer)
 
     logging.info('Python timer trigger function executed.')
+    return {"threshold": threshold_iso, "reminder_stage": stage,
+            "expired": threshold_time <= now}
+
+
+@app.timer_trigger(schedule="0 5 6 * * *", arg_name="myTimer", run_on_startup=False,
+              use_monitor=False)
+def turn_off_trigger(myTimer: func.TimerRequest) -> None:
+    # TODO(cron-agent cutover): remove once homelab-cron-agent job is verified;
+    # /turn_off_check below is the replacement entry point.
+    run_turn_off_check()
+
+
+@app.route(route="turn_off_check", methods=[func.HttpMethod.POST], auth_level=func.AuthLevel.ANONYMOUS)
+def turn_off_check(req: func.HttpRequest) -> func.HttpResponse:
+    # Invoked by homelab-cron-agent (arauth: client_credentials bearer with
+    # the `cron` scope for this API's audience). Host auth is ANONYMOUS so
+    # the bearer reaches the handler; the check happens here.
+    user, error = verify_custom_jwt(req.headers.get("Authorization"))
+    if user is None:
+        return unauthorized_response(error)
+    if not has_scope(user, "cron"):
+        return forbidden_response("cron")
+    result = run_turn_off_check()
+    return func.HttpResponse(json.dumps({"ok": True, **result}),
+                             mimetype="application/json", status_code=200)

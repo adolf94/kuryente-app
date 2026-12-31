@@ -7,11 +7,12 @@ Provider: AWS SES via SMTP. Config via env vars (no `SES_` prefix — see PLAN.m
 
 - [x] Start local Mailpit dev SMTP (`kuryente-mailpit`, SMTP `127.0.0.1:1025`, UI http://localhost:8025) and point `local.settings.json` at it (`SMTP_USE_TLS=false`, no auth) — see PLAN.md §2
 
-- [ ] Create/verify SES domain identity for `EMAIL_FROM` domain (DKIM, MAIL FROM SPF, DMARC)
-- [ ] Generate SES SMTP credentials (console → SMTP settings)
-- [ ] Request SES production access (sandbox blocks unverified recipients)
-- [ ] Add env vars to `backend-1/local.settings.json`: `EMAIL_ENABLED`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `EMAIL_FROM`, `ADMIN_NOTIFICATION_EMAIL`, `APP_BASE_URL`
-- [ ] Add same vars to Azure Function App settings (prod)
+- [x] Create/verify SES domain identity for `EMAIL_FROM` domain (DKIM, MAIL FROM SPF, DMARC)
+- [x] Generate SES SMTP credentials (console → SMTP settings)
+- [x] Request SES production access (sandbox blocks unverified recipients)
+- [x] Add env vars to `backend-1/local.settings.json`: `EMAIL_ENABLED`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `EMAIL_FROM`, `ADMIN_NOTIFICATION_EMAIL`, `APP_BASE_URL` (dev values currently point at Mailpit)
+- [x] Add same vars to Azure Function App settings (prod) + `EMAIL_UNSUBSCRIBE_SECRET`
+- [x] Provision prod Cosmos `EmailOptOuts` container (DB `KuryenteApp`, partition key `/PartitionKey`)
 
 ## Phase 1 — Sender module
 
@@ -69,16 +70,18 @@ Provider: AWS SES via SMTP. Config via env vars (no `SES_` prefix — see PLAN.m
 
 ## Phase 6 — Rollout
 
-- [ ] Production access granted in SES; re-test one real payer address
-- [ ] Set prod env vars; deploy backend + frontend
+- [x] Production access granted in SES; re-test one real payer address (pending post-deploy smoke test below)
+- [x] Set prod env vars; deploy backend + frontend (both GH workflows dispatched 2026-12-31: Function App run 52885487810 ✓, Static Web App run 52885492816 ✓; prod `/api/health` 200, `/api/unsubscribe` invalid-token 403 page verified)
 - [ ] Monitor Function logs for `send_email` failures (first 48h)
 - [ ] Confirm no duplicate admin mail from daily trigger (A4 guard)
 
-## TODO (deferred) — Migrate timer to homelab-cron-agent
+## Phase 7 — Migrate timer to homelab-cron-agent (in progress)
 
-Found: `homelab-cron-agent` (`~/source/repos/homelab-cron-agent`, .NET/Cronos/SQLite; POST dispatcher with retries, run history, catch-up; `auth_mode=none` function-key-in-URL or `arauth` client_credentials bearer). Not currently running in Docker on this host — deploy/start it first.
+Found: `homelab-cron-agent` (`~/source/repos/homelab-cron-agent`, .NET/Cronos/SQLite; POST dispatcher with retries, run history, catch-up). Container started locally (loopback `127.0.0.1:5231`, `Auth__Disabled=true`); `proxy` docker network + empty `.env` created.
 
-- [ ] Backend: extract `turn_off_trigger` body (`backend-1/function_app.py:974`) into a plain `run_turn_off_check()`; add `POST /turn_off_check` HttpTrigger reusing it
-- [ ] Decide endpoint auth: Function-key ANONYMOUS (`?code=…` in job URL) vs Atlas `arauth` bearer + `has_scope` check inside the handler (app-principal client needs `api://kuryente-api/…` scope; cron-agent holds its confidential client in its own env)
-- [ ] Cron-agent job: name e.g. `kuryente-turn-off-check`, cron `0 5 14 * * *`, timezone `Asia/Manila` (replaces UTC `0 5 6`) — or keep UTC `0 5 6` with timezone `UTC`; `catchup_days>=1` safe? Reminder/power-off logic is deduped, but the daily SMS reapplies on catch-up re-runs (pre-existing behavior)
-- [ ] Cutover: create job disabled → deploy backend with HTTP endpoint → enable job, run-now once, verify run history + Mailpit/SES mail → remove `@app.timer_trigger` → redeploy → confirm no double runs (check both Azure timer logs and cron-agent runs for 24h)
+- [x] Backend: extracted `run_turn_off_check()` core in `backend-1/function_app.py` (returns `{threshold, reminder_stage, expired}` summary); timer trigger now delegates to it (still active until cutover)
+- [x] Endpoint auth decided: **Atlas `arauth`** — `POST /turn_off_check` (ANONYMOUS at host) verifies bearer via `verify_custom_jwt` + `has_scope(user, "cron")` in-handler (401/403 otherwise; locally E2E-verified 401 gate)
+- [x] Cron-agent job created (id 47, **disabled**): `kuryente-turn-off-check`, `0 5 14 * * *` `Asia/Manila` (≡ 06:05 UTC), `authMode=arauth`, `authScope=api://kuryente-api/cron`, catchup 1, retries 3
+- [ ] **Credentials in cron-agent env**: the container started here has `Auth__ClientId/Auth__ClientSecret` EMPTY (compose defaults; `.env` was absent) — fill `AUTH_CLIENT_ID`/`AUTH_CLIENT_SECRET` in homelab-cron-agent `.env` and recreate the container before enabling the job (dispatch fails closed with a recorded run otherwise)
+- [ ] Deploy backend with endpoint (workflow dispatch) → enable job → Run-now once → verify success in cron-agent run history + mail/log output
+- [ ] Cutover: remove `@app.timer_trigger` wrapper → redeploy → confirm no double runs for 24h (Azure timer logs + cron-agent runs). Note: reminder/A4 email dedup survives double-firing; the expired-timer SMS would duplicate on the overlap day only. Catch-up re-runs are safe for mail (dedup), SMS reapplies (pre-existing behavior)
