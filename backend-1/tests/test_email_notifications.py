@@ -367,8 +367,12 @@ class TestCronMigrationSource(unittest.TestCase):
 
     def test_core_extracted_and_shared(self):
         self.assertIn("def run_turn_off_check() -> dict:", self.text)
-        # both entry points delegate to the shared core
+        # endpoint delegates to the shared core
         self.assertGreaterEqual(self.text.count("run_turn_off_check()"), 2)
+
+    def test_azure_timer_removed(self):
+        self.assertNotIn("timer_trigger", self.text)
+        self.assertNotIn("def turn_off_trigger", self.text)
 
 
 if __name__ == "__main__":

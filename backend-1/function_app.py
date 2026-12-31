@@ -971,9 +971,9 @@ def chat_with_ai(req:func.HttpRequest) -> func.HttpResponse:
 
 def run_turn_off_check() -> dict:
     """Daily timer check: disconnect reminders (User 8), power-off SMS +
-    Admin A4 email on expiry. Called by the timer trigger (to be replaced
-    by homelab-cron-agent) and by POST /turn_off_check. Returns a summary
-    dict for the HTTP response / logs."""
+    Admin A4 email on expiry. Invoked by homelab-cron-agent via
+    POST /turn_off_check (Azure timer trigger removed at cutover).
+    Returns a summary dict for the HTTP response / logs."""
 
     save_status_checkpoint()
 
@@ -1029,14 +1029,6 @@ def run_turn_off_check() -> dict:
     logging.info('Python timer trigger function executed.')
     return {"threshold": threshold_iso, "reminder_stage": stage,
             "expired": threshold_time <= now}
-
-
-@app.timer_trigger(schedule="0 5 6 * * *", arg_name="myTimer", run_on_startup=False,
-              use_monitor=False)
-def turn_off_trigger(myTimer: func.TimerRequest) -> None:
-    # TODO(cron-agent cutover): remove once homelab-cron-agent job is verified;
-    # /turn_off_check below is the replacement entry point.
-    run_turn_off_check()
 
 
 @app.route(route="turn_off_check", methods=[func.HttpMethod.POST], auth_level=func.AuthLevel.ANONYMOUS)
